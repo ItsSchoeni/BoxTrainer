@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#11171b">
+<meta name="robots" content="noindex">
+<title>Intervall-Timer</title>
+<style>
+:root { --ink: #11171b; --panel: #1a2228; --line: #2a353d; --text: #edf1f3; --muted: #8d9ca6; --work: #e2453a; --err: #ff8a80; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--ink); color: var(--text); font: 16px/1.4 system-ui, sans-serif; }
+main { min-height: 100%; display: flex; flex-direction: column; justify-content: center; gap: 16px; padding: 24px; max-width: 420px; margin: 0 auto; }
+h1 { margin: 0; font-size: 1.6rem; letter-spacing: .03em; text-transform: uppercase; }
+p { margin: 0; color: var(--muted); }
+form { display: flex; flex-direction: column; gap: 12px; }
+input { height: 52px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 0 14px; font-size: 1.1rem; }
+button { height: 56px; border-radius: 12px; border: 0; background: var(--work); color: #fff; font-size: 1.1rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+button:disabled { opacity: .6; }
+.err { color: var(--err); }
+</style>
+</head>
+<body>
+<main id="box">
+  <h1>Intervall-Timer</h1>
+  <p id="msg">Lädt …</p>
+</main>
+<script>
+(() => {
+  // Neueste Version kommt von hier; leer = nur die mitgelieferte Version
+  const REMOTE = 'https://itsschoeni.github.io/BoxTrainer/';
+  const WAIT_MS = 2500;   // so lange beim Start auf eine neue Version warten
+  const $ = (id) => document.getElementById(id);
+  const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const get = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } };
+  const put = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+  const valid = (p) => p && typeof p.v === 'number' && p.data && p.iv && p.salt;
+  const newest = (...ps) => ps.filter(valid).sort((a, b) => b.v - a.v)[0] || null;
+
+  async function fetchJson(url, ms) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms);
+    try {
+      const r = await fetch(url, { cache: 'no-store', signal: ctl.signal });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch (e) {
+      return null;
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  function remember(p) {
+    const cur = get('it-cache');
+    if (valid(p) && (!valid(cur) || p.v > cur.v)) put('it-cache', p);
+  }
+
+  async function decrypt(p, rawKey) {
+    const key = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['decrypt']);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(p.iv) }, key, b64(p.data));
+    return new TextDecoder().decode(plain);
+  }
+  async function deriveKey(pw, p) {
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw.normalize('NFC')), 'PBKDF2', false, ['deriveBits']);
+    return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: b64(p.salt), iterations: p.iter || 600000 }, base, 256);
+  }
+
+  function askPassword(p, wrong) {
+    return new Promise((resolve) => {
+      $('box').innerHTML = `
+        <h1>Intervall-Timer</h1>
+        <p>Gib das Passwort ein. Die App merkt es sich auf diesem Gerät.</p>
+        <form id="f">
+          <input id="pw" type="password" autocomplete="current-password" placeholder="Passwort" aria-label="Passwort" required>
+          <button id="go" type="submit">Öffnen</button>
+          <p id="msg" class="${wrong ? 'err' : ''}">${wrong ? 'Das Passwort stimmt nicht.' : ''}</p>
+        </form>`;
+      $('pw').focus();
+      $('f').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        $('go').disabled = true;
+        $('msg').className = '';
+        $('msg').textContent = 'Prüfe …';
+        try {
+          const raw = await deriveKey($('pw').value, p);
+          const html = await decrypt(p, raw);
+          put('it-key', { salt: p.salt, key: toB64(raw) });
+          resolve(html);
+        } catch (e) {
+          $('go').disabled = false;
+          $('msg').className = 'err';
+          $('msg').textContent = 'Das Passwort stimmt nicht.';
+          $('pw').select();
+        }
+      });
+    });
+  }
+
+  async function main() {
+    if (!window.crypto || !crypto.subtle) {
+      $('msg').textContent = 'Dieser Browser kann den Timer nicht entschlüsseln. Öffne die Seite über https.';
+      return;
+    }
+    // mitgelieferte Version (in der App) bzw. die Version auf dem Server (im Browser)
+    const bundled = fetchJson('timer.enc?t=' + Date.now(), 4000);
+    const remote = REMOTE ? fetchJson(REMOTE + 'timer.enc?t=' + Date.now(), 15000) : Promise.resolve(null);
+    remote.then(remember);   // kommt sie zu spät, ist sie beim nächsten Start da
+    const quick = await Promise.race([remote, new Promise((r) => setTimeout(() => r(null), WAIT_MS))]);
+    const p = newest(quick, await bundled, get('it-cache'));
+    if (!p) {
+      $('msg').textContent = 'Der Timer ist noch nicht auf diesem Gerät. Verbinde dich einmal mit dem Internet und starte neu.';
+      return;
+    }
+    remember(p);
+    let html = null;
+    const k = get('it-key');
+    if (k && k.salt === p.salt) {
+      try { html = await decrypt(p, b64(k.key)); } catch (e) {}
+    }
+    if (!html) html = await askPassword(p, !!(k && k.salt === p.salt));
+    document.open();
+    document.write(html);
+    document.close();
+  }
+  main();
+})();
+</script>
+</body>
+</html>
